@@ -2224,6 +2224,8 @@ private:
 
         constexpr size16_t analyze_states()
         {
+            precompute_first_and_empty();
+
             situation_info root_situation_info{ root_rule_idx, 0, eof_idx };
             size32_t root_sit_idx = make_situation_idx(root_situation_info);
             state_count = 1;
@@ -2246,6 +2248,81 @@ private:
                 current_state++;
             }
             return state_count;
+        }
+
+        constexpr void precompute_first_and_empty()
+        {
+            // Nullability fixed point (converged before FIRST; avoids caching partial results)
+            bool changed = true;
+            while (changed)
+            {
+                changed = false;
+                for (size16_t nt = 0u; nt < nterm_count; ++nt)
+                {
+                    if (nterm_empty.test(nt))
+                        continue;
+                    const utils::slice& s = gi.nterm_rule_slices[nt];
+                    for (size_t i = 0u; i < s.n; ++i)
+                    {
+                        const rule_info& ri = gi.rule_infos[s.start + i];
+                        size_t j = 0u;
+                        for (; j < ri.r_elements; ++j)
+                        {
+                            const symbol& sm = gi.right_sides[ri.r_idx][j];
+                            if (sm.term || !nterm_empty.test(sm.idx))
+                                break;
+                        }
+                        if (j == ri.r_elements)
+                        {
+                            nterm_empty.set(nt);
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // FIRST fixed point (lazy evaluation would cache unconverged results on left/mutual recursion)
+            changed = true;
+            while (changed)
+            {
+                changed = false;
+                for (size16_t nt = 0u; nt < nterm_count; ++nt)
+                {
+                    const utils::slice& s = gi.nterm_rule_slices[nt];
+                    for (size_t i = 0u; i < s.n; ++i)
+                    {
+                        const rule_info& ri = gi.rule_infos[s.start + i];
+                        for (size_t j = 0u; j < ri.r_elements; ++j)
+                        {
+                            const symbol& sm = gi.right_sides[ri.r_idx][j];
+                            if (sm.term)
+                            {
+                                if (!nterm_first[nt].test(sm.idx))
+                                {
+                                    nterm_first[nt].set(sm.idx);
+                                    changed = true;
+                                }
+                                break;
+                            }
+                            for (size16_t t = 0u; t < term_count; ++t)
+                            {
+                                if (!nterm_first[nt].test(t) && nterm_first[sm.idx].test(t))
+                                {
+                                    nterm_first[nt].set(t);
+                                    changed = true;
+                                }
+                            }
+                            if (!nterm_empty.test(sm.idx))
+                                break;
+                        }
+                    }
+                }
+            }
+
+            // After precomputation, make_nterm_first / make_nterm_empty become pure lookups
+            nterm_first_analyzed.set();
+            nterm_empty_analyzed.set();
         }
 
         constexpr void closure(size16_t state_idx, size32_t sit_idx)
@@ -2282,19 +2359,20 @@ private:
                     for (auto i = 0u; i < sl.n; ++i)
                     {
                         size32_t new_sit_idx = make_situation_idx(situation_info{ size16_t(sl.start + i), 0, t });
-                        if (add_situation(state_idx, new_sit_idx, false))
-                            closures[sit_idx].push_back(new_sit_idx);
+                        closures[sit_idx].push_back(new_sit_idx);
+                        add_situation(state_idx, new_sit_idx, false);
                     }
                 }
             }
 
-            if (after_empty)
+            // Skip items already recorded by the first loop when first.test(info.t)
+            if (after_empty && !first.test(info.t))
             {
                 for (auto i = 0u; i < sl.n; ++i)
                 {
                     size32_t new_sit_idx = make_situation_idx(situation_info{ size16_t(sl.start + i), 0, info.t });
-                    if (add_situation(state_idx, new_sit_idx, false))
-                        closures[sit_idx].push_back(new_sit_idx);
+                    closures[sit_idx].push_back(new_sit_idx);
+                    add_situation(state_idx, new_sit_idx, false);
                 }
             }
         }
